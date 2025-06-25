@@ -3,11 +3,18 @@ from bs4 import BeautifulSoup
 import pandas as pd
 import sys
 import time
+import re
 #pip freeze > requirements.txt
+
 print(sys.version)
 print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
 print()
-stock_list=['PLTR','NVDA','SOUN','BTC-USD']
+# === Global Config ===
+# === Globals ===
+base_url = "https://ca.finance.yahoo.com/"
+subdomains = ['', 'sports.', 'movies.', 'style.', 'finance.']
+stock_list = ['PLTR', 'NVDA', 'SOUN', 'BTC-USD']
+
 def accept_cookies(page):
     try:
         page.wait_for_selector("button:has-text('Accept all')", timeout=5000)
@@ -16,7 +23,7 @@ def accept_cookies(page):
     except Exception:
         print("No cookie banner found or timed out.")
 
-def extract_headlines(soup, base_url, subdomains):
+def extract_headlines(soup):
     headlines = []
     for tag in soup.find_all(["h2", "h3"]):
         text = tag.get_text(strip=True)
@@ -47,20 +54,24 @@ def extract_headlines(soup, base_url, subdomains):
             })
     return headlines
 
-def save_to_excel(headlines, filename='yahoo_headlines.xlsx'):
-    df = pd.DataFrame(headlines)
+def save_to_excel(dfs_dict, filename='yahoo_headlines.xlsx'):
+    """
+    dfs_dict: dict of {sheet_name: dataframe}
+    """
     with pd.ExcelWriter(filename, engine='xlsxwriter') as writer:
-        df.to_excel(writer, index=False, sheet_name='Headlines')
-        workbook = writer.book
-        worksheet = writer.sheets['Headlines']
-        max_row, max_col = df.shape
-        worksheet.add_table(0, 0, max_row, max_col - 1, {
-            'columns': [{'header': col} for col in df.columns],
-            'name': 'NewsTable',
-            'style': 'Table Style Medium 2'
-        })
+        for sheet_name, df in dfs_dict.items():
+            df.to_excel(writer, index=False, sheet_name=sheet_name)
+            workbook = writer.book
+            worksheet = writer.sheets[sheet_name]
+            max_row, max_col = df.shape
+            worksheet.add_table(0, 0, max_row, max_col - 1, {
+                'columns': [{'header': col} for col in df.columns],
+                'name': sanitize_excel_name(f"{sheet_name}_table"),
+                'style': 'Table Style Medium 2'
+            })
     print(f"Saved to {filename}")
-def search_stocks(page, stock_list):
+
+def search_stocks(page, stock_list,dfs):
     for stock in stock_list:
         try:
             print(f"🔍 Searching for {stock}...")
@@ -76,12 +87,26 @@ def search_stocks(page, stock_list):
             header_text = header_locator.inner_text()
             if f"({stock.upper()})" in header_text:
                 print(f"✅ Found: {header_text}")
-                page.screenshot(path=f"{stock}_search_result.png")
+                #page.screenshot(path=f"{stock}_search_result.png")
             else:
                 print(f"⚠️ Unexpected header for {stock}: {header_text}")
+            try :
+                stock_headlines = extract_headlines(BeautifulSoup(page.content(),'html.parser'))
+                print(f"✅ headlines extracted: {header_text}")
+                dfs[stock] = pd.DataFrame(stock_headlines)
+            except Exception as e:
+                print(f"❌ Error with extracting headlines {stock}: {e}")
+                
+            
+           
+           
         except Exception as e:
             print(f"❌ Error with {stock}: {e}")
-
+    
+    return dfs
+def sanitize_excel_name(name):
+    # Replace invalid Excel characters with underscore
+    return re.sub(r'[\\/*?:\[\]-]', '_', name)
 
 
 
@@ -90,21 +115,26 @@ def yahoo_news():
     pw = sync_playwright().start()
     browser = pw.chromium.launch(headless=False, slow_mo=2000)
     page = browser.new_page()
-    base_url = "https://ca.finance.yahoo.com/"
-    subdomains = ['', 'sports.', 'movies.', 'style.', 'finance.']
+ 
 
     page.goto(base_url)
     accept_cookies(page)
-
+    #main yahoo page
     soup = BeautifulSoup(page.content(), 'html.parser')
-    headlines = extract_headlines(soup, base_url, subdomains)
+    main_headlines = extract_headlines(soup)
+    dfs = {"YahooFinance": pd.DataFrame(main_headlines)}
+    
+    #search my stocks
+    stock_list = ['PLTR', 'NVDA', 'SOUN', 'BTC-USD']
+    dfs = search_stocks(page,stock_list,dfs)
 
-    save_to_excel(headlines)
-
-    page.screenshot(path="example.png")
-    search_stocks(page,stock_list)
+    save_to_excel(dfs)
+    #close
     page.close()
     browser.close()
+
+
+
 def print_tags(tags):
      print("-----------------------------")
      for i, tag in enumerate(tags, 1):
