@@ -6,7 +6,7 @@ import time
 #pip freeze > requirements.txt
 print(sys.version)
 print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
-
+print()
 def yahoo_news():
     pw = sync_playwright().start()
     browser = pw.chromium.launch(
