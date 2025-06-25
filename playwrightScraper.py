@@ -69,6 +69,18 @@ def save_to_excel(dfs_dict, filename='yahoo_headlines.xlsx'):
                 'name': sanitize_excel_name(f"{sheet_name}_table"),
                 'style': 'Table Style Medium 2'
             })
+              # === Adjust column widths ===
+            # for idx, col in enumerate(df.columns):
+            #     # Get max length of column
+            #     column_len = df[col].astype(str).map(len).max()
+            #     # Set width (with some padding)
+            #     column_width = max(column_len, len(col)) + 5
+            #     worksheet.set_column(idx, idx, column_width)
+            if "NEWS" in df.columns:
+                news_col_index = df.columns.get_loc("NEWS")
+                max_len = df["NEWS"].astype(str).map(len).max()
+                width = max(max_len, len("NEWS")) + 5
+                worksheet.set_column(news_col_index, news_col_index, width)
     print(f"Saved to {filename}")
 
 def search_stocks(page, stock_list,dfs):
@@ -113,7 +125,7 @@ def sanitize_excel_name(name):
 
 def yahoo_news():
     pw = sync_playwright().start()
-    browser = pw.chromium.launch(headless=False, slow_mo=2000)
+    browser = pw.chromium.launch(headless=False, slow_mo=1000)
     page = browser.new_page()
  
 
@@ -132,6 +144,7 @@ def yahoo_news():
     #close
     page.close()
     browser.close()
+    pw.stop()
 
 
 
@@ -143,7 +156,5 @@ def print_tags(tags):
                 print(f"{i}. {text}")
      print("-----------------------------")
 
-
-     
 if __name__ == '__main__':
     yahoo_news()
