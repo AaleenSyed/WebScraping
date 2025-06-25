@@ -7,6 +7,7 @@ import time
 print(sys.version)
 print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
 print()
+stock_list=['PLTR','NVDA','SOUN','BTC-USD']
 def accept_cookies(page):
     try:
         page.wait_for_selector("button:has-text('Accept all')", timeout=5000)
@@ -59,6 +60,31 @@ def save_to_excel(headlines, filename='yahoo_headlines.xlsx'):
             'style': 'Table Style Medium 2'
         })
     print(f"Saved to {filename}")
+def search_stocks(page, stock_list):
+    for stock in stock_list:
+        try:
+            print(f"🔍 Searching for {stock}...")
+            # Fill in the search bar and submit
+            page.get_by_placeholder("Search for news, symbols or companies").fill(stock)
+            page.locator("#ybar-search").click()
+
+            # Wait specifically for the stock's h1 header with the correct class
+            header_locator = page.locator("h1.yf-4vbjci")
+            header_locator.wait_for(timeout=10000)  # wait up to 10 seconds
+
+            # Confirm it includes the stock ticker
+            header_text = header_locator.inner_text()
+            if f"({stock.upper()})" in header_text:
+                print(f"✅ Found: {header_text}")
+                page.screenshot(path=f"{stock}_search_result.png")
+            else:
+                print(f"⚠️ Unexpected header for {stock}: {header_text}")
+        except Exception as e:
+            print(f"❌ Error with {stock}: {e}")
+
+
+
+
 
 def yahoo_news():
     pw = sync_playwright().start()
@@ -76,6 +102,7 @@ def yahoo_news():
     save_to_excel(headlines)
 
     page.screenshot(path="example.png")
+    search_stocks(page,stock_list)
     page.close()
     browser.close()
 def print_tags(tags):
