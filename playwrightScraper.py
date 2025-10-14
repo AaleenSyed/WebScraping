@@ -88,8 +88,12 @@ def search_stocks(page, stock_list,dfs):
         try:
             print(f"🔍 Searching for {stock}...")
             # Fill in the search bar and submit
-            page.get_by_placeholder("Search for news, symbols or companies").fill(stock)
-            page.locator("#ybar-search").click()
+            page.wait_for_selector("input[id*='sbq'], input[placeholder*='Search']", timeout=10000)
+            page.locator("input[id*='sbq'], input[placeholder*='Search']").fill(stock)
+            page.keyboard.press("Enter")
+
+            # page.get_by_placeholder("Search for news, symbols or companies").fill(stock)
+            # page.locator("#ybar-search").click()
 
             # Wait specifically for the stock's h1 header with the correct class
             header_locator = page.locator("h1.yf-4vbjci")
@@ -137,7 +141,7 @@ def yahoo_news():
     dfs = {"YahooFinance": pd.DataFrame(main_headlines)}
     
     #search my stocks
-    stock_list = ['PLTR', 'NVDA', 'SOUN', 'BTC-USD']
+    #stock_list = ['PLTR', 'NVDA', 'SOUN', 'BTC-USD']
     dfs = search_stocks(page,stock_list,dfs)
 
     save_to_excel(dfs)
