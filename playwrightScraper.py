@@ -1,155 +1,164 @@
-from playwright.sync_api import sync_playwright
-from bs4 import BeautifulSoup
-import pandas as pd
+"""Scrape Yahoo Finance Canada headlines, plus the news for each stock ticker, into Excel."""
+import argparse
+import re
 import sys
 import time
-import re
-#pip freeze > requirements.txt
+from urllib.parse import quote, urljoin
 
-print(sys.version)
-print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
-print()
-# === Global Config ===
+import pandas as pd
+from bs4 import BeautifulSoup
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
+from playwright.sync_api import sync_playwright
+
 # === Globals ===
 base_url = "https://ca.finance.yahoo.com/"
-subdomains = ['', 'sports.', 'movies.', 'style.', 'finance.']
 stock_list = ['PLTR', 'NVDA', 'SOUN', 'BTC-USD']
+columns = ["NEWS", "LINK", "Keyword"]
+search_box = "input[id*='sbq'], input[placeholder*='Search']"
+# Articles and videos look like /news/<slug>; section links like /quote/NVDA/news/ do not.
+article_url = re.compile(r"/(news|video|articles|m)/[^/?#]+")
 
-def accept_cookies(page):
+
+def dismiss_cookies(page):
+    """Decline optional cookies, if Yahoo shows the banner (it depends on your region)."""
     try:
-        page.wait_for_selector("button:has-text('Accept all')", timeout=5000)
-        page.click("button:has-text('Accept all')")
-        print("Cookie banner accepted.")
+        page.locator("button:has-text('Reject all')").first.click(timeout=5000)
+        print("Cookie banner dismissed.")
     except Exception:
-        print("No cookie banner found or timed out.")
+        print("No cookie banner found.")
+
 
 def extract_headlines(soup):
     headlines = []
+    seen = set()
     for tag in soup.find_all(["h2", "h3"]):
         text = tag.get_text(strip=True)
-        parent_link = tag.find_parent('a') or tag.find('a')
-        href = parent_link['href'] if parent_link and parent_link.has_attr('href') else ""
-        if text and href:
-            if href.startswith("http"):
-                full_link = href
-            elif href.startswith("/") and not href.startswith("/#"):
-                full_link = f"{base_url}{href}"
-            else:
-                continue  # skip invalid links
-
-            # Skip links that exactly match any base url for subdomains
-            skip = False
-            for ext in subdomains:
-                check_url = f"https://ca.{ext}yahoo.com".rstrip("/")
-                if full_link.rstrip("/") == check_url:
-                    skip = True
-                    break
-            if skip:
-                continue
-
-            headlines.append({
-                "NEWS": text,
-                "LINK": f'=HYPERLINK("{full_link}", "{full_link}")',
-                "Keyword": "tbd"
-            })
+        link = tag.find_parent('a') or tag.find('a')
+        href = link.get('href') if link else None
+        if not text or not href or not article_url.search(href):
+            continue
+        full_link = urljoin(base_url, href)
+        if full_link in seen:
+            continue
+        seen.add(full_link)
+        headlines.append({"NEWS": text, "LINK": full_link, "Keyword": "tbd"})
     return headlines
+
+
+def sanitize_excel_name(name):
+    # Table names only allow letters, digits and underscores
+    return re.sub(r'\W', '_', name)
+
 
 def save_to_excel(dfs_dict, filename='yahoo_headlines.xlsx'):
     """
     dfs_dict: dict of {sheet_name: dataframe}
     """
-    with pd.ExcelWriter(filename, engine='xlsxwriter') as writer:
+    # Headlines are untrusted text: never let one starting with "=" become a formula
+    options = {'options': {'strings_to_formulas': False}}
+    with pd.ExcelWriter(filename, engine='xlsxwriter', engine_kwargs=options) as writer:
         for sheet_name, df in dfs_dict.items():
             df.to_excel(writer, index=False, sheet_name=sheet_name)
-            workbook = writer.book
             worksheet = writer.sheets[sheet_name]
             max_row, max_col = df.shape
-            worksheet.add_table(0, 0, max_row, max_col - 1, {
+            # A table needs at least one data row, even when there are no headlines
+            worksheet.add_table(0, 0, max(max_row, 1), max_col - 1, {
                 'columns': [{'header': col} for col in df.columns],
-                'name': sanitize_excel_name(f"{sheet_name}_table"),
+                'name': f"news_{sanitize_excel_name(sheet_name)}",
                 'style': 'Table Style Medium 2'
             })
-              # === Adjust column widths ===
-            # for idx, col in enumerate(df.columns):
-            #     # Get max length of column
-            #     column_len = df[col].astype(str).map(len).max()
-            #     # Set width (with some padding)
-            #     column_width = max(column_len, len(col)) + 5
-            #     worksheet.set_column(idx, idx, column_width)
-            if "NEWS" in df.columns:
-                news_col_index = df.columns.get_loc("NEWS")
-                max_len = df["NEWS"].astype(str).map(len).max()
-                width = max(max_len, len("NEWS")) + 5
-                worksheet.set_column(news_col_index, news_col_index, width)
+            for row, url in enumerate(df["LINK"], 1):
+                worksheet.write_url(row, df.columns.get_loc("LINK"), url)
+            longest = max(df["NEWS"].astype(str).map(len), default=0)
+            worksheet.set_column(0, 0, min(max(longest, 4) + 5, 100))
+            worksheet.set_column(1, 1, 60)
     print(f"Saved to {filename}")
 
-def search_stocks(page, stock_list,dfs):
-    for stock in stock_list:
+
+def read_headlines(page):
+    """Wait for the page to render its headlines, then extract them."""
+    page.locator("a:has(h3), h3:has(a)").first.wait_for(timeout=15000)
+    headlines = extract_headlines(BeautifulSoup(page.content(), 'html.parser'))
+    if not headlines:
+        raise LookupError("no headlines on the page")
+    return headlines
+
+
+def search_stock(page, stock):
+    """Search for one ticker and return the headlines on its quote page."""
+    print(f"🔍 Searching for {stock}...")
+    box = page.locator(search_box).first
+    # Match the header by its text: Yahoo's generated CSS classes change between releases.
+    # Including the ticker also stops us from reading the previous stock's page.
+    header = page.locator("h1", has_text=f"({stock})").first
+
+    # Yahoo clears the box if we type before its scripts have loaded, so retry the search.
+    # Its search also mangles symbols such as ^GSPC, so finish by opening the quote page directly.
+    for attempt in range(3):
+        if attempt < 2:
+            box.fill(stock)
+            box.press("Enter")
+        else:
+            page.goto(f"{base_url}quote/{quote(stock)}/", wait_until="domcontentloaded")
         try:
-            print(f"🔍 Searching for {stock}...")
-            # Fill in the search bar and submit
-            page.wait_for_selector("input[id*='sbq'], input[placeholder*='Search']", timeout=10000)
-            page.locator("input[id*='sbq'], input[placeholder*='Search']").fill(stock)
-            page.keyboard.press("Enter")
+            header.wait_for(timeout=6000)
+            break
+        except PlaywrightTimeout:
+            if attempt == 2:
+                raise LookupError("no quote page found") from None
 
-            # page.get_by_placeholder("Search for news, symbols or companies").fill(stock)
-            # page.locator("#ybar-search").click()
+    headlines = read_headlines(page)
+    print(f"✅ {header.inner_text()}: {len(headlines)} headlines")
+    return headlines
 
-            # Wait specifically for the stock's h1 header with the correct class
-            header_locator = page.locator("h1.yf-4vbjci")
-            header_locator.wait_for(timeout=10000)  # wait up to 10 seconds
 
-            # Confirm it includes the stock ticker
-            header_text = header_locator.inner_text()
-            if f"({stock.upper()})" in header_text:
-                print(f"✅ Found: {header_text}")
-                #page.screenshot(path=f"{stock}_search_result.png")
-            else:
-                print(f"⚠️ Unexpected header for {stock}: {header_text}")
-            try :
-                stock_headlines = extract_headlines(BeautifulSoup(page.content(),'html.parser'))
-                print(f"✅ headlines extracted: {header_text}")
-                dfs[stock] = pd.DataFrame(stock_headlines)
-            except Exception as e:
-                print(f"❌ Error with extracting headlines {stock}: {e}")
-                
-            
-           
-           
+def scrape(page, stocks):
+    """Return ({sheet_name: dataframe}, [tickers that failed])."""
+    page.goto(base_url, wait_until="domcontentloaded")
+    dismiss_cookies(page)
+    main_headlines = read_headlines(page)
+    print(f"✅ Front page: {len(main_headlines)} headlines")
+    dfs = {"YahooFinance": pd.DataFrame(main_headlines, columns=columns)}
+
+    failed = []
+    for stock in stocks:
+        try:
+            dfs[stock] = pd.DataFrame(search_stock(page, stock), columns=columns)
         except Exception as e:
-            print(f"❌ Error with {stock}: {e}")
-    
-    return dfs
-def sanitize_excel_name(name):
-    # Replace invalid Excel characters with underscore
-    return re.sub(r'[\\/*?:\[\]-]', '_', name)
+            print(f"❌ {stock}: {str(e).splitlines()[0]}")
+            failed.append(stock)
+    return dfs, failed
 
 
+def yahoo_news(stocks=stock_list, filename='yahoo_headlines.xlsx', headed=False, slow_mo=0):
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
+        try:
+            # Yahoo turns away the default "HeadlessChrome" user agent
+            agent = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{browser.version} Safari/537.36"
+            page = browser.new_page(user_agent=agent)
+            dfs, failed = scrape(page, stocks)
+        finally:
+            browser.close()
+    save_to_excel(dfs, filename)
+    return failed
 
 
-def yahoo_news():
-    pw = sync_playwright().start()
-    browser = pw.chromium.launch(headless=False, slow_mo=1000)
-    page = browser.new_page()
- 
+def main():
+    # Windows consoles default to cp1252, which cannot print the emoji below
+    sys.stdout.reconfigure(encoding='utf-8')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tickers', nargs='*', default=stock_list, help=f"default: {' '.join(stock_list)}")
+    parser.add_argument('-o', '--output', default='yahoo_headlines.xlsx', help="default: %(default)s")
+    parser.add_argument('--headed', action='store_true', help="show the browser window")
+    parser.add_argument('--slow-mo', type=int, default=0, metavar='MS', help="pause between browser actions")
+    args = parser.parse_args()
 
-    page.goto(base_url)
-    accept_cookies(page)
-    #main yahoo page
-    soup = BeautifulSoup(page.content(), 'html.parser')
-    main_headlines = extract_headlines(soup)
-    dfs = {"YahooFinance": pd.DataFrame(main_headlines)}
-    
-    #search my stocks
-    #stock_list = ['PLTR', 'NVDA', 'SOUN', 'BTC-USD']
-    dfs = search_stocks(page,stock_list,dfs)
-
-    save_to_excel(dfs)
-    #close
-    page.close()
-    browser.close()
-    pw.stop()
-
+    print(time.strftime("%Y-%m-%d %H:%M:%S"))
+    stocks = list(dict.fromkeys(t.upper() for t in args.tickers))
+    failed = yahoo_news(stocks, args.output, args.headed, args.slow_mo)
+    if failed:
+        sys.exit(f"Failed: {', '.join(failed)}")
 
 
 def print_tags(tags):
@@ -160,5 +169,6 @@ def print_tags(tags):
                 print(f"{i}. {text}")
      print("-----------------------------")
 
+
 if __name__ == '__main__':
-    yahoo_news()
+    main()
